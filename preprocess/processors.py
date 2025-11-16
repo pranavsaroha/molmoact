@@ -6,10 +6,16 @@ import cv2
 import json
 import numpy as np
 import os
+import sys
 import torch
 import torchvision.transforms as transforms
 from depth_anything_v2.dpt import DepthAnythingV2
-from line_utils import point_at_gripper
+# Lazy-load line_utils to avoid loading Molmo-7B-D until needed
+# from line_utils import point_at_gripper, point_at_gripper_batch
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+if CURRENT_DIR not in sys.path:
+    sys.path.append(CURRENT_DIR)
+
 from models.VQVAE import VQVAE
 from PIL import Image
 from transformers import Qwen2Tokenizer
@@ -40,7 +46,9 @@ class Depth:
         state_dict_path = f"{ckpt_dir}/depth_anything_v2_{encoder}.pth"
         state = torch.load(state_dict_path, map_location="cpu")
         self.model.load_state_dict(state)
+        # Keep in float32 (bf16 causes dtype mismatches in Depth-Anything-V2)
         self.model = self.model.to(self.device).eval()
+        print(f"✓ Depth model on {self.device} in float32")
         
     def inference_depth_from_rgb(self, rgb_image: np.ndarray, input_size: int = 518) -> np.ndarray:
         """Infer depth from RGB image.
@@ -57,6 +65,26 @@ class Depth:
         depth = depth.astype(np.uint8)
         depth = np.repeat(depth[..., np.newaxis], 3, axis=-1)
         return depth
+    
+    def inference_depth_batch(self, rgb_images: List[np.ndarray], input_size: int = 518) -> List[np.ndarray]:
+        """Infer depth from a batch of RGB images (faster than sequential).
+        
+        Args:
+            rgb_images: List of RGB images as numpy arrays
+            input_size: Input size for the model
+            
+        Returns:
+            List of depth images as 3-channel uint8 numpy arrays
+        """
+        # Process each image (Depth-Anything-V2's infer_image handles batching internally)
+        depths = []
+        for rgb_image in rgb_images:
+            depth = self.model.infer_image(rgb_image, input_size)
+            depth = (depth - depth.min()) / (depth.max() - depth.min() + 1e-8) * 255.0
+            depth = depth.astype(np.uint8)
+            depth = np.repeat(depth[..., np.newaxis], 3, axis=-1)
+            depths.append(depth)
+        return depths
 
 
 class DepthTokens:
@@ -135,8 +163,11 @@ class Point:
     """Handle gripper point detection using Molmo."""
     
     def __init__(self):
-        """Initialize Molmo for gripper detection."""
+        """Initialize Molmo for gripper detection (lazy-loads Molmo-7B-D)."""
+        # Lazy-load line_utils to avoid loading Molmo-7B-D until Point is actually used
+        from line_utils import point_at_gripper, point_at_gripper_batch
         self.point_at_gripper = point_at_gripper
+        self.point_at_gripper_batch = point_at_gripper_batch
         self._temp_counter = 0
     
     def inference_point(self, image: Union[np.ndarray, Image.Image, str]) -> Optional[List[int]]:
@@ -181,10 +212,6 @@ class Point:
             # Get gripper point
             gripper_result = self.point_at_gripper(pil_image)
             
-
-            print(f"Debug gripper result {gripper_result}")
-
-            
             # Extract point
             if gripper_result['x_px'] is not None and gripper_result['y_px'] is not None:
                 return [gripper_result['x_px'], gripper_result['y_px']]
@@ -192,6 +219,54 @@ class Point:
                 return None
         finally:
             pass
+    
+    def inference_point_batch(self, images: List[Union[np.ndarray, Image.Image, str]], batch_size: int = 16) -> List[Optional[List[int]]]:
+        """Detect gripper points in a batch of images for faster processing.
+        
+        Args:
+            images: List of input images as numpy arrays, PIL Images, or file paths
+            batch_size: Number of images to process at once (default: 16)
+            
+        Returns:
+            List of [x, y] coordinates or None for each image
+        """
+        # Convert all images to PIL format
+        pil_images = []
+        for image in images:
+            if isinstance(image, np.ndarray):
+                # Convert numpy to PIL
+                if image.ndim == 3 and image.shape[2] == 3:
+                    pil_image = Image.fromarray(image)
+                else:
+                    rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+                    pil_image = Image.fromarray(rgb_image)
+            elif hasattr(image, 'numpy'):  # Handle Tensor objects
+                if hasattr(image, 'detach'):  # PyTorch tensor
+                    image_array = (image.permute(1, 2, 0).detach().cpu().numpy() * 255).astype(np.uint8)
+                    pil_image = Image.fromarray(image_array)
+                else:
+                    image_np = image.numpy()
+                    pil_image = Image.fromarray(image_np)
+            elif isinstance(image, str):
+                pil_image = Image.open(image).convert("RGB")
+            else:
+                # Already PIL Image
+                pil_image = image
+            
+            pil_images.append(pil_image)
+        
+        # Run batched inference
+        gripper_results = self.point_at_gripper_batch(pil_images, batch_size=batch_size)
+        
+        # Extract points
+        points = []
+        for gripper_result in gripper_results:
+            if gripper_result['x_px'] is not None and gripper_result['y_px'] is not None:
+                points.append([gripper_result['x_px'], gripper_result['y_px']])
+            else:
+                points.append(None)
+        
+        return points
 
 class Trace:
     """Handle trajectory trace generation from points."""

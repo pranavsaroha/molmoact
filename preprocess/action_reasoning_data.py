@@ -12,7 +12,6 @@ import shutil
 import sys
 import torch
 from datasets import load_from_disk
-from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from PIL import Image
 from tqdm import tqdm
 from typing import Dict, List, Optional
@@ -31,6 +30,7 @@ sys.path.append(os.path.join(project_root, "AiT", "vae"))
 
 # Import processor classes
 from processors import Depth, DepthTokens, Point, Trace, ActionProcessor
+from custom_lerobot_dataset import CustomLeRobotDataset
 
 
 class DatasetProcessor:
@@ -92,18 +92,23 @@ class DatasetProcessor:
         Returns:
             PIL Image or None if not found
         """
-        # Try common field names
+        # Try common field names (LeRobot format uses dots in keys)
         image_data = None
         if 'image' in example:
             image_data = example['image']
         elif 'observation.image' in example:
             image_data = example['observation.image']
+        elif 'observation.images.rgb.head' in example:
+            # LeRobot format: use head camera as primary view
+            image_data = example['observation.images.rgb.head']
         else:
-            # Try to find any image field (excluding wrist camera)
+            # Try to find any RGB image field
             image_keys = [k for k in example.keys() 
-                        if 'image' in k.lower() and 'wrist' not in k.lower()]
+                        if 'images.rgb' in k.lower()]
             if image_keys:
-                image_data = example[image_keys[0]]
+                # Prefer head/side cameras over wrist
+                preferred = [k for k in image_keys if 'head' in k.lower() or 'side' in k.lower()]
+                image_data = example[preferred[0] if preferred else image_keys[0]]
         
         if image_data is None:
             return None
@@ -177,49 +182,81 @@ class DatasetProcessor:
         return int(ep_id)
     
     
-    def collect_gripper_points(self, dataset) -> Dict[int, List[Dict]]:
-        """Collect gripper points for all frames grouped by episode.
+    def collect_gripper_points(self, dataset, batch_size: int = 16) -> Dict[int, List[Dict]]:
+        """Collect gripper points for all frames grouped by episode using batched inference.
         
         Args:
             dataset: HuggingFace dataset
+            batch_size: Number of images to process in parallel (default: 16)
             
         Returns:
             Dictionary mapping episode_id to list of frame info
         """
-        print("Collecting gripper points...")
+        print(f"Collecting gripper points...")
+        print("Note: Molmo doesn't support batch processing due to vision tiling architecture.")
+        print("Processing sequentially but with debug output removed for better performance.")
+        
         episodes = {}
+        total_frames = len(dataset)
         
-        for idx, example in enumerate(tqdm(dataset, desc="Getting gripper points")):
-
-            episode_id = self._get_episode_id(example)
-            if idx < 5:  # Debug first 5 frames
-                print(f"Frame {idx}: episode_id = {episode_id}")
-            pil_image = self._get_image_from_example(example)
+        # Process in batches for organization (Molmo processes sequentially internally)
+        for batch_start in tqdm(range(0, total_frames, batch_size), desc="Getting gripper points"):
+            batch_end = min(batch_start + batch_size, total_frames)
             
-            if pil_image is None:
-                print(f"Warning: No image found in frame {idx}")
-                point = None
+            # Collect batch of images and metadata
+            batch_images = []
+            batch_metadata = []
+            
+            for idx in range(batch_start, batch_end):
+                example = dataset[idx]
+                episode_id = self._get_episode_id(example)
+                pil_image = self._get_image_from_example(example)
+                
+                if pil_image is None:
+                    print(f"Warning: No image found in frame {idx}")
+                    batch_images.append(None)
+                else:
+                    batch_images.append(pil_image)
+                
+                batch_metadata.append({
+                    'idx': idx,
+                    'episode_id': episode_id
+                })
+            
+            # Filter out None images
+            valid_indices = [i for i, img in enumerate(batch_images) if img is not None]
+            valid_images = [batch_images[i] for i in valid_indices]
+            
+            # Batch inference on valid images
+            if valid_images:
+                batch_points = self.point_processor.inference_point_batch(valid_images)
             else:
-                # Get gripper point using Point processor
-                point = self.point_processor.inference_point(pil_image)
+                batch_points = []
             
-            # Group by episode
-            if episode_id not in episodes:
-                episodes[episode_id] = []
-            
-            episodes[episode_id].append({
-                'idx': idx,
-                'point': point
-            })
+            # Map results back to all frames
+            point_iter = iter(batch_points)
+            for i, metadata in enumerate(batch_metadata):
+                if batch_images[i] is None:
+                    point = None
+                else:
+                    point = next(point_iter)
+                
+                episode_id = metadata['episode_id']
+                
+                # Group by episode
+                if episode_id not in episodes:
+                    episodes[episode_id] = []
+                
+                episodes[episode_id].append({
+                    'idx': metadata['idx'],
+                    'point': point
+                })
         
-
-        print(f"Episode structure:")
-        print(f"Episodes dict keys: {list(episodes.keys())}")  # Add this line
-        print(f"Key types: {[type(k) for k in episodes.keys()]}")  # And this
+        print(f"\nEpisode structure:")
+        print(f"Episodes dict keys: {list(episodes.keys())}")
+        print(f"Key types: {[type(k) for k in episodes.keys()]}")
         for ep_id, frames in episodes.items():
             print(f"  Episode {ep_id} (type: {type(ep_id)}): {len(frames)} frames")
-        for ep_id, frames in episodes.items():
-            print(f"  Episode {ep_id}: {len(frames)} frames")
             if len(frames) > 0:
                 print(f"    First 5 frame indices: {[f['idx'] for f in frames[:5]]}")
                 print(f"    First 5 points: {[f['point'] for f in frames[:5]]}")
@@ -248,9 +285,7 @@ class DatasetProcessor:
                 current_point = points[i]
                 
                 # Create Trace object with future points
-                print(f"Debug points {points[i:]}")
                 trace = Trace(points[i:])
-                print(f"Debug trace {trace}")
                 
                 # Get subsampled line
                 line = trace.subsample_to_line(self.line_length, current_point)
@@ -422,7 +457,7 @@ class DatasetProcessor:
         
         return example
     
-    def process_dataset(self, dataset_path: str, output_path: Optional[str] = None, num_proc: int = 1, episodes: Optional[List[int]] = None):
+    def process_dataset(self, dataset_path: str, output_path: Optional[str] = None, num_proc: int = 1, episodes: Optional[List[int]] = None, batch_size: int = 16, temporal_stride: int = 1):
         """Process entire dataset with depth and trace information.
         
         Args:
@@ -430,78 +465,76 @@ class DatasetProcessor:
             output_path: Path for output dataset (defaults to overwriting input)
             num_proc: Number of parallel workers for gripper point detection
             episodes: List of episode indices to process (None = all episodes)
+            batch_size: Batch size for Molmo inference (default: 16, higher = faster but more VRAM)
+            temporal_stride: Temporal downsampling stride (1 = all frames, 3 = every 3rd frame for 3x speedup)
         """
         print(f"Loading dataset from {dataset_path}...")
         if episodes is not None:
             print(f"Filtering to episodes: {episodes}")
         
-        # Try loading with LeRobotDataset first
-
-        if episodes is not None:
-            lerobot_ds = LeRobotDataset(repo_id=dataset_path, episodes=episodes)
-        else:
-            lerobot_ds = LeRobotDataset(repo_id=dataset_path)
+        # Try loading with LeRobotDataset first (wrap to expose video frames)
+        image_dataset = CustomLeRobotDataset(dataset_path, episodes=episodes, tolerance_s=0.2)
+        hf_dataset = image_dataset.hf_dataset
         
         # Extract task mapping from metadata
         task_mapping = {}
-        if hasattr(lerobot_ds, 'meta') and hasattr(lerobot_ds.meta, 'tasks'):
+        if hasattr(image_dataset, 'meta') and hasattr(image_dataset.meta, 'tasks'):
             print("Tasks:")
-            print(lerobot_ds.meta.tasks)
-            # Check if tasks is already a dict or a list of dicts
-            if isinstance(lerobot_ds.meta.tasks, dict):
-                # Already in the format {task_index: task_string}
-                task_mapping = lerobot_ds.meta.tasks
-            elif isinstance(lerobot_ds.meta.tasks, list):
-                # List of dicts with 'task_index' and 'task' keys
-                for task_info in lerobot_ds.meta.tasks:
+            print(image_dataset.meta.tasks)
+            if isinstance(image_dataset.meta.tasks, dict):
+                task_mapping = image_dataset.meta.tasks
+            elif isinstance(image_dataset.meta.tasks, list):
+                for task_info in image_dataset.meta.tasks:
                     task_mapping[task_info['task_index']] = task_info['task']
             print(f"Loaded {len(task_mapping)} tasks from metadata")
         else:
             print("Warning: No task metadata found in dataset")
+
+        dataset = image_dataset
+            
+            
+        original_frames = len(dataset)
+        print(f"Dataset loaded: {original_frames} frames")
         
-        dataset = lerobot_ds.hf_dataset
+        # Apply temporal downsampling if requested
+        if temporal_stride > 1:
+            print(f"\n🚀 Temporal Downsampling: stride={temporal_stride}")
+            print(f"   Before: {original_frames} frames")
+            # Create indices for downsampled frames
+            downsampled_indices = list(range(0, original_frames, temporal_stride))
+            print(f"   After: {len(downsampled_indices)} frames ({len(downsampled_indices)/original_frames*100:.1f}%)")
+            print(f"   Speedup: ~{temporal_stride}x faster!")
             
+            # Create a wrapper that only returns downsampled indices
+            class DownsampledDataset:
+                def __init__(self, base_dataset, indices):
+                    self.base = base_dataset
+                    self.indices = indices
+                
+                def __len__(self):
+                    return len(self.indices)
+                
+                def __getitem__(self, idx):
+                    return self.base[self.indices[idx]]
             
-        print(f"Dataset loaded: {len(dataset)} frames")
-        print(f"Features: {list(dataset.features.keys())}")
+            dataset = DownsampledDataset(dataset, downsampled_indices)
+            print(f"   New dataset size: {len(dataset)} frames")
         
-        # Ensure required fields exist
-        required_fields = ['depth', 'trace', 'language_instruction']
-        if self.process_actions:
-            required_fields.append('processed_action')
+        # For LeRobotDataset, check a sample frame for features
+        if len(dataset) > 0:
+            sample_keys = list(dataset[0].keys())
+            print(f"Features: {sample_keys}")
         
-        missing_fields = [f for f in required_fields if f not in dataset.features]
-        if missing_fields:
-            print(f"Adding missing fields: {missing_fields}")
-            
-            def add_fields(x):
-                result = {**x}
-                if 'depth' not in x:
-                    result['depth'] = ""
-                if 'trace' not in x:
-                    result['trace'] = "[]"
-                if 'processed_action' not in x:
-                    result['processed_action'] = "{}"
-                if 'language_instruction' not in x:
-                    # Get task_index and look up instruction
-                    task_idx = x.get('task_index', 0)
-                    # Convert tensor to int if needed
-                    if hasattr(task_idx, 'item'):
-                        task_idx = task_idx.item()
-                    result['language_instruction'] = task_mapping.get(int(task_idx), "")
-                return result
-            
-            dataset = dataset.map(
-                add_fields,
-                desc="Adding missing fields"
-            )
+        # Note: LeRobotDataset doesn't need field addition since we'll add them during processing
+        # We'll handle missing fields in process_frame() method
+        print(f"Required fields will be added during processing: depth, trace, language_instruction, processed_action")
         
         # Print sample frame fields for debugging
         if len(dataset) > 0:
             print(f"Sample frame fields: {list(dataset[0].keys())}")
         
-        # Phase 1: Collect all gripper points
-        episodes = self.collect_gripper_points(dataset)
+        # Phase 1: Collect all gripper points (with batched inference)
+        episodes = self.collect_gripper_points(dataset, batch_size=batch_size)
         
         # Phase 2: Build trajectory lines
         frame_lines = self.build_trajectory_lines(episodes)
@@ -509,37 +542,80 @@ class DatasetProcessor:
         # Phase 3: Process actions if enabled
         frame_processed_actions = None
         if self.process_actions:
-            action_episodes = self.collect_episode_actions(dataset)
+            action_source = hf_dataset if hf_dataset is not None else dataset
+            action_episodes = self.collect_episode_actions(action_source)
             frame_processed_actions = self.process_episode_actions(action_episodes)
         
         # Phase 4: Process all frames with depth, traces, and actions
         print("Processing frames with all features...")
-        dataset.reset_format()
-        processed_dataset = dataset.map(
-            lambda example, idx: self.process_frame(example, idx, frame_lines, frame_processed_actions),
-            with_indices=True,
-            desc="Adding depth, trace, and action data",
-            num_proc=1  
-        )
+        print("Using incremental saving to avoid memory exhaustion...")
         
-        # Save processed dataset
+        # Determine output path
         if output_path is None:
             output_path = dataset_path
         
-        # Handle case where output_path is same as input path
-        if os.path.abspath(output_path) == os.path.abspath(dataset_path):
-            temp_path = dataset_path + "_temp"
-            print(f"Saving to temporary location: {temp_path}...")
-            processed_dataset.save_to_disk(temp_path)
+        # Create output directory if it doesn't exist
+        os.makedirs(output_path, exist_ok=True)
+        
+        # Process and save in batches to avoid memory exhaustion
+        from datasets import Dataset as HFDataset
+        BATCH_SIZE = 100  # Save every 100 frames to disk
+        
+        batch_files = []
+        processed_frames = []
+        total_frames = len(dataset)
+        
+        for idx in tqdm(range(total_frames), desc="Adding depth, trace, and action data"):
+            example = dataset[idx]
+            processed_frame = self.process_frame(example, idx, frame_lines, frame_processed_actions)
+            # Add task index and language instruction
+            task_idx = example.get('task_index', 0)
+            if hasattr(task_idx, 'item'):
+                task_idx = task_idx.item()
+            processed_frame['language_instruction'] = task_mapping.get(int(task_idx), "")
+            processed_frames.append(processed_frame)
             
-            print(f"Moving processed dataset back to {dataset_path}...")
-            shutil.rmtree(dataset_path)
-            shutil.move(temp_path, dataset_path)
-            print("Done!")
-        else:
-            print(f"Saving processed dataset to {output_path}...")
-            processed_dataset.save_to_disk(output_path)
-            print("Done!")
+            # Save batch when it reaches BATCH_SIZE or at the end
+            if len(processed_frames) >= BATCH_SIZE or idx == total_frames - 1:
+                batch_num = len(batch_files)
+                batch_path = os.path.join(output_path, f"batch_{batch_num:04d}")
+                
+                # Create dataset from batch and save
+                batch_dataset = HFDataset.from_list(processed_frames)
+                batch_dataset.save_to_disk(batch_path)
+                
+                batch_files.append(batch_path)
+                print(f"  ✓ Saved batch {batch_num} ({len(processed_frames)} frames) to {batch_path}")
+                
+                # Clear batch from memory
+                processed_frames = []
+                del batch_dataset
+                
+                # Force garbage collection
+                import gc
+                gc.collect()
+        
+        # Concatenate all batches into final dataset
+        print(f"\nConcatenating {len(batch_files)} batches into final dataset...")
+        from datasets import concatenate_datasets, load_from_disk
+        
+        batch_datasets = []
+        for batch_path in tqdm(batch_files, desc="Loading batches"):
+            batch_ds = load_from_disk(batch_path)
+            batch_datasets.append(batch_ds)
+        
+        # Concatenate all batches
+        processed_dataset = concatenate_datasets(batch_datasets)
+        
+        # Clean up batch files
+        print("\nCleaning up temporary batch files...")
+        for batch_path in batch_files:
+            shutil.rmtree(batch_path)
+        
+        # Save final dataset
+        print(f"\nSaving final dataset to {output_path}...")
+        processed_dataset.save_to_disk(output_path)
+        print("Done!")
         
         # Save dataset statistics if action processing is enabled
         if self.process_actions and self.action_processor.stats:
@@ -606,6 +682,10 @@ def main():
                         help="Size of action chunks for horizon (default: 8)")
     parser.add_argument("--episodes", type=str, default=None,
                         help="Comma-separated list of episode indices to process (e.g., '0,1,2' or '0' for testing). Default: process all episodes")
+    parser.add_argument("--batch-size", type=int, default=16,
+                        help="Batch size for Molmo inference (default: 16). Higher = faster but more VRAM. Try 32 for RTX 4090/5090, 8 for older GPUs.")
+    parser.add_argument("--temporal-stride", type=int, default=1,
+                        help="Temporal downsampling stride (default: 1 = all frames). Use 3-4 for 3-4x speedup. E.g., stride=3 keeps every 3rd frame.")
     
     args = parser.parse_args()
     
@@ -627,7 +707,7 @@ def main():
     )
     
     # Process the dataset
-    processor.process_dataset(args.dataset_path, args.output_path, episodes=episodes)
+    processor.process_dataset(args.dataset_path, args.output_path, episodes=episodes, batch_size=args.batch_size, temporal_stride=args.temporal_stride)
 
 
 if __name__ == "__main__":

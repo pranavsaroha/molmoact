@@ -94,6 +94,50 @@ def point_at_gripper(image, prompt: str = "point to the robot gripper"):
     
     return result
 
+
+def point_at_gripper_batch(images, prompt: str = "point to the robot gripper", batch_size: int = 16):
+    """
+    Run Molmo inference on multiple images sequentially (Molmo vision tiling does not support true batching).
+
+    Args:
+        images: List of PIL Images
+        prompt: Instruction text (default: "point to the robot gripper")
+        batch_size: Ignored (kept for API compatibility)
+
+    Returns:
+        List of dicts with keys 'x_pct', 'y_pct', 'x_px', 'y_px', 'text'
+    """
+    results = []
+    for img in images:
+        results.append(point_at_gripper(img, prompt))
+    return results
+
+
+def point_at_gripper_batch(images, prompt: str = "point to the robot gripper", batch_size: int = 16):
+    """
+    Run Molmo inference on multiple images sequentially (no true batching support in Molmo).
+    
+    Note: Molmo's architecture doesn't support batch processing due to its vision tiling.
+    This function processes images sequentially but without debug output for speed.
+    
+    Args:
+        images: List of PIL Images
+        prompt: Instruction text (default: "point to the robot gripper")
+        batch_size: Ignored (kept for API compatibility)
+    
+    Returns:
+        List of dicts with keys 'x_pct', 'y_pct' (percentages), 'x_px', 'y_px' (pixels), 'text' (raw output)
+    """
+    results = []
+    
+    # Process each image individually (Molmo doesn't support true batching)
+    for img in images:
+        result = point_at_gripper(img, prompt)
+        results.append(result)
+    
+    return results
+
+
 # Example usage:
 if __name__ == "__main__":
     result = point_at_gripper("/weka/oe-training-default/jasonl/Depth-Anything-V2/test.png")
